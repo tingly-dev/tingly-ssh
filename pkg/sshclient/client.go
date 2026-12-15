@@ -2,9 +2,12 @@ package sshclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // Client is the main SSH client providing connection and tunneling functionality
@@ -145,39 +150,69 @@ func dialChain(ctx context.Context, hops []*Config) (*ssh.Client, []*ssh.Client,
 // dialHop opens one SSH connection: directly, or through via when it is set.
 // label prefixes errors so a failure names its hop. Gives up when ctx is done.
 func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string) (*ssh.Client, error) {
-	// Parse private key
-	var signer ssh.Signer
-	var err error
-
-	if config.Passphrase != "" {
-		signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(config.PrivateKey), []byte(config.Passphrase))
-	} else {
-		signer, err = ssh.ParsePrivateKey([]byte(config.PrivateKey))
-	}
-
-	if err != nil {
-		return nil, wrapError(ErrKeyInvalid, fmt.Errorf("%sfailed to parse private key: %w", label, err))
-	}
-
-	// Build SSH client config
-	sshConfig := &ssh.ClientConfig{
-		User: config.Username,
-		Auth: []ssh.AuthMethod{
-			ssh.PublicKeys(signer),
-		},
-		ClientVersion:   "SSH-2.0-TinglySSH_1.0",
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // For simplicity, like JSch's StrictHostKeyChecking=no
-	}
-
-	// If known hosts provided, use host key verification
-	if config.KnownHosts != "" {
-		hostKeyCallback, err := parseKnownHosts(config.Host, config.KnownHosts)
-		if err != nil {
-			// Log warning but continue with insecure mode
-			// In production, you might want to fail here
-		} else {
-			sshConfig.HostKeyCallback = hostKeyCallback
+	// Authentication: agent, private key, then password. Validate requires at
+	// least one.
+	var auths []ssh.AuthMethod
+	var agentConn net.Conn
+	if config.Agent {
+		sock := config.AgentSocket
+		if sock == "" {
+			sock = os.Getenv("SSH_AUTH_SOCK")
 		}
+		if sock == "" {
+			return nil, newErrorf(ErrAuthFailed, "%sagent auth requested but SSH_AUTH_SOCK is not set", label)
+		}
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			return nil, wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
+		}
+		signers, err := agent.NewClient(conn).Signers()
+		if err != nil {
+			conn.Close()
+			return nil, wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
+		}
+		if len(signers) == 0 {
+			conn.Close()
+			return nil, newErrorf(ErrAuthFailed, "%sagent holds no keys", label)
+		}
+		agentConn = conn
+		auths = append(auths, ssh.PublicKeys(signers...))
+	}
+	if config.PrivateKey != "" {
+		var signer ssh.Signer
+		var err error
+		if config.Passphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(config.PrivateKey), []byte(config.Passphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey([]byte(config.PrivateKey))
+		}
+		if err != nil {
+			if agentConn != nil {
+				agentConn.Close()
+			}
+			return nil, wrapError(ErrKeyInvalid, fmt.Errorf("%sfailed to parse private key: %w", label, err))
+		}
+		auths = append(auths, ssh.PublicKeys(signer))
+	}
+	if config.Password != "" {
+		auths = append(auths, ssh.Password(config.Password))
+	}
+	// The agent signs during the handshake; keep its connection open until
+	// NewClientConn has finished with it.
+	if agentConn != nil {
+		defer agentConn.Close()
+	}
+
+	hostKeyCallback, err := hostKeyCallback(config)
+	if err != nil {
+		return nil, wrapError(ErrInvalidConfig, fmt.Errorf("%s%w", label, err))
+	}
+
+	sshConfig := &ssh.ClientConfig{
+		User:            config.Username,
+		Auth:            auths,
+		ClientVersion:   "SSH-2.0-TinglySSH_1.0",
+		HostKeyCallback: hostKeyCallback,
 	}
 
 	addr := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
@@ -226,7 +261,7 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 	case r := <-done:
 		if r.err != nil {
 			conn.Close()
-			return nil, abort(r.err)
+			return nil, handshakeError(label, where, r.err)
 		}
 		return ssh.NewClient(r.cc, r.chans, r.reqs), nil
 	case <-dctx.Done():
@@ -695,13 +730,182 @@ func (c *Client) Dial(network, addr string) (net.Conn, error) {
 	return conn, nil
 }
 
-// parseKnownHosts parses known_hosts content and returns a host key callback
-// Note: For now, this is not fully implemented. The default behavior is InsecureIgnoreHostKey
-// similar to JSch's StrictHostKeyChecking=no
-func parseKnownHosts(host, knownHosts string) (ssh.HostKeyCallback, error) {
-	// TODO: Implement proper known_hosts parsing
-	// For now, return insecure callback to match JSch behavior
-	return ssh.InsecureIgnoreHostKey(), nil
+// hostKeyCallback builds the verification callback for one hop from its
+// KnownHosts content/file and HostKeyPolicy.
+func hostKeyCallback(config *Config) (ssh.HostKeyCallback, error) {
+	policy := config.HostKeyPolicy
+	if policy == "" {
+		if config.KnownHosts != "" || config.KnownHostsFile != "" || config.HostKeyPrompt != nil {
+			policy = HostKeyPolicyStrict
+		} else {
+			// Historical behavior: no source and no policy means no
+			// verification. Callers that care set a policy or a source.
+			policy = HostKeyPolicyInsecure
+		}
+	}
+	if policy == HostKeyPolicyInsecure {
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
+	if policy != HostKeyPolicyStrict {
+		return nil, fmt.Errorf("unknown host key policy %q", policy)
+	}
+
+	files, cleanup, err := knownHostsFiles(config)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	var verify ssh.HostKeyCallback
+	if len(files) > 0 {
+		verify, err = knownhosts.New(files...)
+		if err != nil {
+			return nil, fmt.Errorf("known_hosts: %w", err)
+		}
+	}
+
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		fingerprint := ssh.FingerprintSHA256(key)
+		if verify != nil {
+			err := verify(hostname, remote, key)
+			if err == nil {
+				return nil
+			}
+			var keyErr *knownhosts.KeyError
+			if !errors.As(err, &keyErr) {
+				return err
+			}
+			if len(keyErr.Want) > 0 {
+				want := ssh.FingerprintSHA256(keyErr.Want[0].Key)
+				return &Error{
+					Code:        ErrHostKeyMismatch,
+					Message:     fmt.Sprintf("host key for %s changed: got %s, known %s", hostname, fingerprint, want),
+					Fingerprint: fingerprint,
+				}
+			}
+			// An empty Want means the host is simply unknown; fall through to
+			// the prompt.
+		}
+		if config.HostKeyPrompt != nil {
+			if err := config.HostKeyPrompt.ConfirmHostKey(hostname, fingerprint); err != nil {
+				return &Error{Code: ErrHostKeyUnknown, Message: err.Error(), Fingerprint: fingerprint}
+			}
+			return nil
+		}
+		return &Error{
+			Code:        ErrHostKeyUnknown,
+			Message:     fmt.Sprintf("host key for %s is not in known_hosts (%s); confirm it, add it, or set HostKeyPrompt", hostname, fingerprint),
+			Fingerprint: fingerprint,
+		}
+	}, nil
+}
+
+// knownHostsFiles lists the known_hosts files to read. KnownHosts content is
+// written to a temporary file just long enough for knownhosts.New to parse it;
+// it is public key material, not a secret.
+func knownHostsFiles(config *Config) (files []string, cleanup func(), err error) {
+	cleanup = func() {}
+	if config.KnownHostsFile != "" {
+		p := expandHome(config.KnownHostsFile)
+		switch _, statErr := os.Stat(p); {
+		case statErr == nil:
+			files = append(files, p)
+		case errors.Is(statErr, os.ErrNotExist):
+			// Like OpenSSH, a missing file is empty, not an error.
+		default:
+			return nil, cleanup, fmt.Errorf("known_hosts %s: %w", p, statErr)
+		}
+	}
+	if config.KnownHosts != "" {
+		f, createErr := os.CreateTemp("", "tingly-ssh-known-hosts-*")
+		if createErr != nil {
+			return nil, cleanup, fmt.Errorf("known_hosts content: %w", createErr)
+		}
+		name := f.Name()
+		cleanup = func() { os.Remove(name) }
+		if _, writeErr := f.WriteString(config.KnownHosts); writeErr != nil {
+			f.Close()
+			cleanup()
+			return nil, func() {}, fmt.Errorf("known_hosts content: %w", writeErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("known_hosts content: %w", closeErr)
+		}
+		files = append(files, name)
+	}
+	return files, cleanup, nil
+}
+
+// expandHome expands a leading ~ or ~/ in path.
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			if path == "~" {
+				return home
+			}
+			return filepath.Join(home, path[2:])
+		}
+	}
+	return path
+}
+
+// handshakeError classifies a failed SSH handshake: our own host-key errors
+// pass through, an authentication rejection becomes ErrAuthFailed, and
+// anything else is a connection failure.
+func handshakeError(label, where string, err error) *Error {
+	var own *Error
+	if errors.As(err, &own) {
+		return own
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "unable to authenticate") || strings.Contains(msg, "no supported methods remain") {
+		return wrapError(ErrAuthFailed, fmt.Errorf("%sauthentication failed for %s: %w", label, where, err))
+	}
+	return wrapError(ErrConnectionFailed, fmt.Errorf("%shandshake with %s failed: %w", label, where, err))
+}
+
+// InspectHostKey dials the server, completes the key exchange and returns the
+// host key's SHA256 fingerprint without authenticating. It is what a UI calls
+// before asking the user to trust a new host. It does not go through
+// Config.Jump; the connection is closed.
+func InspectHostKey(ctx context.Context, config *Config) (string, error) {
+	if config == nil || config.Host == "" || config.Port <= 0 {
+		return "", newError(ErrInvalidConfig, "host and port are required")
+	}
+	addr := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
+	var dialer net.Dialer
+	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	conn, err := dialer.DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return "", wrapError(ErrConnectionFailed, fmt.Errorf("inspect host key: %w", err))
+	}
+	defer conn.Close()
+
+	var fingerprint string
+	stop := errors.New("host key inspected")
+	user := config.Username
+	if user == "" {
+		user = "inspect"
+	}
+	cc := &ssh.ClientConfig{
+		User:          user,
+		Auth:          []ssh.AuthMethod{ssh.Password("inspect")},
+		ClientVersion: "SSH-2.0-TinglySSH_1.0",
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			fingerprint = ssh.FingerprintSHA256(key)
+			return stop
+		},
+	}
+	_, _, _, err = ssh.NewClientConn(conn, addr, cc)
+	if fingerprint != "" {
+		return fingerprint, nil
+	}
+	if err != nil {
+		return "", wrapError(ErrConnectionFailed, fmt.Errorf("inspect host key: %w", err))
+	}
+	return "", newError(ErrConnectionFailed, "inspect host key: the server presented no host key")
 }
 
 // pipeConnections pipes data between two connections bidirectionally.

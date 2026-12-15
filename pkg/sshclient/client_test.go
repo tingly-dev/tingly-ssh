@@ -85,11 +85,77 @@ func TestSshConfigValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "empty private key",
+			name: "no authentication method",
 			config: &Config{
 				Host:     "example.com",
 				Port:     22,
 				Username: "user",
+			},
+			wantErr: true,
+		},
+		{
+			name: "password auth valid",
+			config: &Config{
+				Host:     "example.com",
+				Port:     22,
+				Username: "user",
+				Password: "secret",
+			},
+			wantErr: false,
+		},
+		{
+			name: "agent auth valid",
+			config: &Config{
+				Host:     "example.com",
+				Port:     22,
+				Username: "user",
+				Agent:    true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "strict policy without a source",
+			config: &Config{
+				Host:          "example.com",
+				Port:          22,
+				Username:      "user",
+				PrivateKey:    "key",
+				HostKeyPolicy: HostKeyPolicyStrict,
+			},
+			wantErr: true,
+		},
+		{
+			name: "strict policy with known hosts",
+			config: &Config{
+				Host:          "example.com",
+				Port:          22,
+				Username:      "user",
+				PrivateKey:    "key",
+				KnownHosts:    "host key",
+				HostKeyPolicy: HostKeyPolicyStrict,
+			},
+			wantErr: false,
+		},
+		{
+			name: "insecure policy with a source",
+			config: &Config{
+				Host:          "example.com",
+				Port:          22,
+				Username:      "user",
+				PrivateKey:    "key",
+				KnownHosts:    "host key",
+				HostKeyPolicy: HostKeyPolicyInsecure,
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown policy",
+			config: &Config{
+				Host:          "example.com",
+				Port:          22,
+				Username:      "user",
+				PrivateKey:    "key",
+				HostKeyPolicy: "bogus",
 			},
 			wantErr: true,
 		},

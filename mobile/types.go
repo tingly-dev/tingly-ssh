@@ -8,12 +8,19 @@ import "github.com/tingly-dev/tingly-ssh/pkg/sshclient"
 
 // SshConfig holds SSH connection configuration.
 type SshConfig struct {
-	Host       string
-	Port       int
-	Username   string
-	PrivateKey string
-	Passphrase string
-	KnownHosts string
+	Host        string
+	Port        int
+	Username    string
+	PrivateKey  string
+	Passphrase  string
+	KnownHosts  string
+	Password    string
+	Agent       bool
+	AgentSocket string
+	// KnownHostsFile is an OpenSSH known_hosts file, verified strictly.
+	KnownHostsFile string
+	// HostKeyPolicy is "strict" or "insecure"; see sshclient.Config.
+	HostKeyPolicy string
 	// Jump is an optional jump host this connection is opened through (ProxyJump).
 	Jump *SshConfig
 }
@@ -113,6 +120,8 @@ func toConfig(c *SshConfig) *sshclient.Config {
 	for src, n := c, 0; src != nil && n <= sshclient.MaxHops; src, n = src.Jump, n+1 {
 		cur.Host, cur.Port, cur.Username = src.Host, src.Port, src.Username
 		cur.PrivateKey, cur.Passphrase, cur.KnownHosts = src.PrivateKey, src.Passphrase, src.KnownHosts
+		cur.Password, cur.Agent, cur.AgentSocket = src.Password, src.Agent, src.AgentSocket
+		cur.KnownHostsFile, cur.HostKeyPolicy = src.KnownHostsFile, src.HostKeyPolicy
 		if src.Jump != nil && n < sshclient.MaxHops {
 			cur.Jump = &sshclient.Config{}
 			cur = cur.Jump

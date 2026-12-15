@@ -14,6 +14,8 @@ const (
 	ErrAlreadyConnected = 7
 	ErrInvalidConfig    = 8
 	ErrCancelled        = 9 // Connect aborted by Disconnect
+	ErrHostKeyUnknown   = 10
+	ErrHostKeyMismatch  = 11
 )
 
 // Error messages for each error code
@@ -28,6 +30,8 @@ var errorMessages = map[int]string{
 	ErrAlreadyConnected: "Already connected to SSH server",
 	ErrInvalidConfig:    "Invalid configuration",
 	ErrCancelled:        "Connection cancelled",
+	ErrHostKeyUnknown:   "Host key is not trusted",
+	ErrHostKeyMismatch:  "Host key changed",
 }
 
 // Error represents an error from SSH operations
@@ -35,6 +39,9 @@ var errorMessages = map[int]string{
 type Error struct {
 	Code    int
 	Message string
+	// Fingerprint is the server host key's SHA256 fingerprint when Code is
+	// ErrHostKeyUnknown or ErrHostKeyMismatch.
+	Fingerprint string
 }
 
 // Error implements the error interface
