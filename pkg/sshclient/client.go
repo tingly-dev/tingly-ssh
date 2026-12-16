@@ -92,7 +92,8 @@ func (c *Client) Connect(config *Config) error {
 	c.cancelConnect = cancel
 	c.mu.Unlock()
 
-	client, jumps, err := dialChain(ctx, config.chain())
+	hops := config.chain()
+	client, jumps, err := dialChain(ctx, hops, len(hops))
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -129,12 +130,14 @@ func (c *Client) Connect(config *Config) error {
 var connectTimeout = 30 * time.Second
 
 // dialChain connects through hops in order, returning the last one and the
-// jump hosts it goes through. On failure nothing is left open.
-func dialChain(ctx context.Context, hops []*Config) (*ssh.Client, []*ssh.Client, error) {
+// jump hosts it goes through. On failure nothing is left open. total is the
+// length of the whole chain, so errors name the hop even when only the jump
+// hosts are dialled (host-key inspection).
+func dialChain(ctx context.Context, hops []*Config, total int) (*ssh.Client, []*ssh.Client, error) {
 	var jumps []*ssh.Client
 	var via *ssh.Client
 	for i, hop := range hops {
-		client, err := dialHop(ctx, hop, via, hopLabel(i, len(hops)))
+		client, err := dialHop(ctx, hop, via, hopLabel(i, total))
 		if err != nil {
 			closeClients(jumps)
 			return nil, nil, err
@@ -150,34 +153,11 @@ func dialChain(ctx context.Context, hops []*Config) (*ssh.Client, []*ssh.Client,
 // dialHop opens one SSH connection: directly, or through via when it is set.
 // label prefixes errors so a failure names its hop. Gives up when ctx is done.
 func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string) (*ssh.Client, error) {
-	// Authentication: agent, private key, then password. Validate requires at
-	// least one.
-	var auths []ssh.AuthMethod
-	var agentConn net.Conn
-	if config.Agent {
-		sock := config.AgentSocket
-		if sock == "" {
-			sock = os.Getenv("SSH_AUTH_SOCK")
-		}
-		if sock == "" {
-			return nil, newErrorf(ErrAuthFailed, "%sagent auth requested but SSH_AUTH_SOCK is not set", label)
-		}
-		conn, err := net.Dial("unix", sock)
-		if err != nil {
-			return nil, wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
-		}
-		signers, err := agent.NewClient(conn).Signers()
-		if err != nil {
-			conn.Close()
-			return nil, wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
-		}
-		if len(signers) == 0 {
-			conn.Close()
-			return nil, newErrorf(ErrAuthFailed, "%sagent holds no keys", label)
-		}
-		agentConn = conn
-		auths = append(auths, ssh.PublicKeys(signers...))
-	}
+	// Authentication: every key (the configured files, then the agent's) in
+	// one publickey method, then password. Validate requires at least one.
+	// One method matters: the Go client tries each method name once, so a
+	// second publickey method would never run after the first was rejected,
+	// where ssh offers the agent's keys and the IdentityFiles in one go.
 	var signers []ssh.Signer
 	if config.PrivateKey != "" {
 		var signer ssh.Signer
@@ -188,37 +168,63 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 			signer, err = ssh.ParsePrivateKey([]byte(config.PrivateKey))
 		}
 		if err != nil {
-			if agentConn != nil {
-				agentConn.Close()
-			}
 			return nil, wrapError(ErrKeyInvalid, fmt.Errorf("%sfailed to parse private key: %w", label, err))
 		}
 		signers = append(signers, signer)
 	}
 	// Further keys are offered together, in order, like ssh's IdentityFile
-	// list. One this client cannot parse does not block the others.
+	// list. One this client cannot parse (a passphrase-protected key, say,
+	// whose copy the agent may hold) does not block the others.
+	unparsed := 0
 	for _, raw := range config.PrivateKeys {
 		signer, err := ssh.ParsePrivateKey([]byte(raw))
 		if err != nil {
+			unparsed++
 			continue
 		}
 		signers = append(signers, signer)
 	}
+	var agentConn net.Conn
+	var agentErr error
+	if config.Agent {
+		sock := config.AgentSocket
+		if sock == "" {
+			sock = os.Getenv("SSH_AUTH_SOCK")
+		}
+		if sock == "" {
+			agentErr = newErrorf(ErrAuthFailed, "%sagent auth requested but SSH_AUTH_SOCK is not set", label)
+		} else if conn, err := net.Dial("unix", sock); err != nil {
+			agentErr = wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
+		} else if keys, err := agent.NewClient(conn).Signers(); err != nil {
+			conn.Close()
+			agentErr = wrapError(ErrAuthFailed, fmt.Errorf("%sagent: %w", label, err))
+		} else if len(keys) == 0 {
+			conn.Close()
+			agentErr = newErrorf(ErrAuthFailed, "%sagent holds no keys", label)
+		} else {
+			// The agent signs during the handshake; keep its connection open
+			// until NewClientConn has finished with it.
+			agentConn = conn
+			defer agentConn.Close()
+			signers = append(signers, keys...)
+		}
+	}
+	var auths []ssh.AuthMethod
 	if len(signers) > 0 {
 		auths = append(auths, ssh.PublicKeys(signers...))
-	} else if config.PrivateKey != "" || len(config.PrivateKeys) > 0 {
-		if agentConn != nil {
-			agentConn.Close()
-		}
-		return nil, newErrorf(ErrKeyInvalid, "%snone of the private keys could be parsed", label)
 	}
 	if config.Password != "" {
 		auths = append(auths, ssh.Password(config.Password))
 	}
-	// The agent signs during the handshake; keep its connection open until
-	// NewClientConn has finished with it.
-	if agentConn != nil {
-		defer agentConn.Close()
+	if len(auths) == 0 {
+		// Nothing to offer: say why. The agent is the more specific reason
+		// when it was asked for.
+		if agentErr != nil {
+			return nil, agentErr
+		}
+		if unparsed > 0 {
+			return nil, newErrorf(ErrKeyInvalid, "%snone of the private keys could be parsed (a passphrase-protected key needs the ssh-agent)", label)
+		}
 	}
 
 	hostKeyCallback, err := hostKeyCallback(config)
@@ -898,7 +904,7 @@ func InspectHostKey(ctx context.Context, config *Config) (string, error) {
 	if len(hops) > 1 {
 		var jumps []*ssh.Client
 		var err error
-		via, jumps, err = dialChain(ctx, hops[:len(hops)-1])
+		via, jumps, err = dialChain(ctx, hops[:len(hops)-1], len(hops))
 		if err != nil {
 			return "", err
 		}
