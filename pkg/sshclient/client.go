@@ -891,11 +891,31 @@ func InspectHostKey(ctx context.Context, config *Config) (string, error) {
 	if config == nil || config.Host == "" || config.Port <= 0 {
 		return "", newError(ErrInvalidConfig, "host and port are required")
 	}
+	// A target behind jump hosts is only reachable through them: those hops
+	// are opened and authenticated first, then the target's key is inspected.
+	hops := config.chain()
+	var via *ssh.Client
+	if len(hops) > 1 {
+		var jumps []*ssh.Client
+		var err error
+		via, jumps, err = dialChain(ctx, hops[:len(hops)-1])
+		if err != nil {
+			return "", err
+		}
+		defer closeClients(jumps)
+		defer via.Close() // dialChain returns the last jump separately
+	}
 	addr := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
 	var dialer net.Dialer
 	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	conn, err := dialer.DialContext(dctx, "tcp", addr)
+	var conn net.Conn
+	var err error
+	if via == nil {
+		conn, err = dialer.DialContext(dctx, "tcp", addr)
+	} else {
+		conn, err = via.DialContext(dctx, "tcp", addr)
+	}
 	if err != nil {
 		return "", wrapError(ErrConnectionFailed, fmt.Errorf("inspect host key: %w", err))
 	}
