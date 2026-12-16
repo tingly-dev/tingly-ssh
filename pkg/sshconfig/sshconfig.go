@@ -56,13 +56,13 @@ type Resolved struct {
 // Summary is one alias as a list in a UI shows it: enough to pick from,
 // without the full identity-file list.
 type Summary struct {
-	Alias     string
-	HostName  string
-	User      string
-	Port      int
-	ProxyJump string
-	Error     string
-	Warnings  []string
+	Alias     string   `json:"alias"`
+	HostName  string   `json:"host_name"`
+	User      string   `json:"user"`
+	Port      int      `json:"port"`
+	ProxyJump string   `json:"proxy_jump,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Warnings  []string `json:"warnings,omitempty"`
 }
 
 // Config is a parsed ssh_config. Its zero value is an empty configuration.
