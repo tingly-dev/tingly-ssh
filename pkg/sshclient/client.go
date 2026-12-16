@@ -178,6 +178,7 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 		agentConn = conn
 		auths = append(auths, ssh.PublicKeys(signers...))
 	}
+	var signers []ssh.Signer
 	if config.PrivateKey != "" {
 		var signer ssh.Signer
 		var err error
@@ -192,7 +193,24 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 			}
 			return nil, wrapError(ErrKeyInvalid, fmt.Errorf("%sfailed to parse private key: %w", label, err))
 		}
-		auths = append(auths, ssh.PublicKeys(signer))
+		signers = append(signers, signer)
+	}
+	// Further keys are offered together, in order, like ssh's IdentityFile
+	// list. One this client cannot parse does not block the others.
+	for _, raw := range config.PrivateKeys {
+		signer, err := ssh.ParsePrivateKey([]byte(raw))
+		if err != nil {
+			continue
+		}
+		signers = append(signers, signer)
+	}
+	if len(signers) > 0 {
+		auths = append(auths, ssh.PublicKeys(signers...))
+	} else if config.PrivateKey != "" || len(config.PrivateKeys) > 0 {
+		if agentConn != nil {
+			agentConn.Close()
+		}
+		return nil, newErrorf(ErrKeyInvalid, "%snone of the private keys could be parsed", label)
 	}
 	if config.Password != "" {
 		auths = append(auths, ssh.Password(config.Password))

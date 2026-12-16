@@ -10,7 +10,12 @@ type Config struct {
 	Username   string // SSH username
 	PrivateKey string // Private key content (PEM format)
 	Passphrase string // Passphrase for encrypted private key (optional)
-	KnownHosts string // Known hosts content (optional, for host verification)
+	// PrivateKeys are further private keys (PEM content) offered after
+	// PrivateKey, in order, like ssh trying every IdentityFile. A key that
+	// cannot be parsed (for example an encrypted one without a passphrase) is
+	// skipped as long as another key remains; Passphrase does not apply here.
+	PrivateKeys []string
+	KnownHosts  string // Known hosts content (optional, for host verification)
 
 	// Password authenticates with a password when set.
 	Password string
@@ -108,8 +113,8 @@ func (c *Config) validateHost() *Error {
 	if c.Username == "" {
 		return newError(ErrInvalidConfig, "username is required")
 	}
-	if c.PrivateKey == "" && c.Password == "" && !c.Agent {
-		return newError(ErrInvalidConfig, "an authentication method is required: set PrivateKey, Password or Agent")
+	if c.PrivateKey == "" && len(c.PrivateKeys) == 0 && c.Password == "" && !c.Agent {
+		return newError(ErrInvalidConfig, "an authentication method is required: set PrivateKey, PrivateKeys, Password or Agent")
 	}
 	switch c.HostKeyPolicy {
 	case "", HostKeyPolicyStrict, HostKeyPolicyInsecure:
