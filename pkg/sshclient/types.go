@@ -12,9 +12,43 @@ type Config struct {
 	Passphrase string // Passphrase for encrypted private key (optional)
 	KnownHosts string // Known hosts content (optional, for host verification)
 
+	// Password authenticates with a password when set.
+	Password string
+	// Agent offers the keys held by the ssh-agent at AgentSocket. With Agent
+	// set and AgentSocket empty, $SSH_AUTH_SOCK is used.
+	Agent       bool
+	AgentSocket string
+	// KnownHostsFile is an OpenSSH known_hosts file, verified strictly. It is
+	// read on Connect; the file stays where it is.
+	KnownHostsFile string
+	// HostKeyPolicy selects host-key verification: HostKeyPolicyStrict
+	// requires a known-hosts source or HostKeyPrompt, and rejects a host that
+	// is absent from both; HostKeyPolicyInsecure skips verification. Empty
+	// infers strict when KnownHosts, KnownHostsFile or HostKeyPrompt is set,
+	// and keeps the historical insecure behavior otherwise.
+	HostKeyPolicy string
+	// HostKeyPrompt is asked to confirm a host key that strict verification
+	// does not know. Returning nil accepts it for this connection; the caller
+	// persists it if it wants to. Without a prompt, an unknown key fails with
+	// ErrHostKeyUnknown and its Fingerprint.
+	HostKeyPrompt HostKeyPrompt
+
 	// Jump is an optional jump host (like OpenSSH ProxyJump): this connection is
 	// opened through it. Jump may itself have a Jump, up to MaxHops hosts in total.
 	Jump *Config
+}
+
+// Host key policies accepted by Config.HostKeyPolicy.
+const (
+	HostKeyPolicyStrict   = "strict"
+	HostKeyPolicyInsecure = "insecure"
+)
+
+// HostKeyPrompt decides an unknown host key during strict verification.
+// fingerprint is the server key's SHA256 fingerprint (for example
+// "SHA256:abc…"), the value OpenSSH prints and known_hosts tooling compares.
+type HostKeyPrompt interface {
+	ConfirmHostKey(host, fingerprint string) error
 }
 
 // MaxHops is the longest supported chain, target included (1 jump + target = 2).
@@ -74,8 +108,19 @@ func (c *Config) validateHost() *Error {
 	if c.Username == "" {
 		return newError(ErrInvalidConfig, "username is required")
 	}
-	if c.PrivateKey == "" {
-		return newError(ErrInvalidConfig, "private key is required")
+	if c.PrivateKey == "" && c.Password == "" && !c.Agent {
+		return newError(ErrInvalidConfig, "an authentication method is required: set PrivateKey, Password or Agent")
+	}
+	switch c.HostKeyPolicy {
+	case "", HostKeyPolicyStrict, HostKeyPolicyInsecure:
+	default:
+		return newErrorf(ErrInvalidConfig, "unknown host key policy %q (want %q or %q)", c.HostKeyPolicy, HostKeyPolicyStrict, HostKeyPolicyInsecure)
+	}
+	if c.HostKeyPolicy == HostKeyPolicyInsecure && (c.KnownHosts != "" || c.KnownHostsFile != "" || c.HostKeyPrompt != nil) {
+		return newError(ErrInvalidConfig, "host key policy is insecure but a known-hosts source or prompt is set; remove one")
+	}
+	if c.HostKeyPolicy == HostKeyPolicyStrict && c.KnownHosts == "" && c.KnownHostsFile == "" && c.HostKeyPrompt == nil {
+		return newError(ErrInvalidConfig, "strict host key policy needs KnownHosts, KnownHostsFile or HostKeyPrompt")
 	}
 	return nil
 }

@@ -14,15 +14,19 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // testSSHServer is a minimal in-process SSH server that accepts any public key
 // and supports direct-tcpip (local forwarding) channels.
 type testSSHServer struct {
-	ln       net.Listener
-	mu       sync.Mutex
-	conns    []net.Conn
-	forwards atomic.Int32 // direct-tcpip channels opened through this server
+	ln         net.Listener
+	hostSigner ssh.Signer
+	mu         sync.Mutex
+	conns      []net.Conn
+	forwards   atomic.Int32 // direct-tcpip channels opened through this server
+	// password, when set, is the only password accepted.
+	password string
 }
 
 func newTestSSHServer(t *testing.T) *testSSHServer {
@@ -32,16 +36,23 @@ func newTestSSHServer(t *testing.T) *testSSHServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &ssh.ServerConfig{
-		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, nil },
-	}
-	cfg.AddHostKey(hostSigner)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &testSSHServer{ln: ln}
+	s := &testSSHServer{ln: ln, hostSigner: hostSigner}
+	cfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, nil },
+		PasswordCallback: func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			if s.password != "" && string(pw) == s.password {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("password rejected")
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -56,6 +67,16 @@ func newTestSSHServer(t *testing.T) *testSSHServer {
 	}()
 	t.Cleanup(func() { ln.Close(); s.dropAll() })
 	return s
+}
+
+// hostKeyLine is this server's known_hosts line for 127.0.0.1:<port>.
+func (s *testSSHServer) hostKeyLine() string {
+	return knownhosts.Line([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(s.port()))}, s.hostSigner.PublicKey())
+}
+
+// fingerprint is the SHA256 fingerprint a client should see for this server.
+func (s *testSSHServer) fingerprint() string {
+	return ssh.FingerprintSHA256(s.hostSigner.PublicKey())
 }
 
 func (s *testSSHServer) serve(nc net.Conn, cfg *ssh.ServerConfig) {
