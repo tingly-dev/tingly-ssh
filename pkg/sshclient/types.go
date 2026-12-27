@@ -41,6 +41,18 @@ type Config struct {
 	// Jump is an optional jump host (like OpenSSH ProxyJump): this connection is
 	// opened through it. Jump may itself have a Jump, up to MaxHops hosts in total.
 	Jump *Config
+
+	// ProxyURL routes the first hop's TCP connection (the jump host when Jump
+	// is set, else this host) through a SOCKS5 proxy:
+	// "socks5://[user@]host[:port]" (port 1080 by default; "socks5h://" is
+	// accepted and means the same). The SSH host name is sent to the proxy
+	// unresolved, so the proxy does the DNS lookup. Only socks5 is supported,
+	// and only on the config passed to Connect or InspectHostKey, not on a
+	// Jump. Environment proxy variables are not read.
+	ProxyURL string
+	// ProxyPassword is the SOCKS5 password for ProxyURL's user. It is kept out
+	// of the URL so the URL can be stored and shown without the secret.
+	ProxyPassword string
 }
 
 // Host key policies accepted by Config.HostKeyPolicy.
@@ -79,6 +91,9 @@ func (c *Config) Validate() error {
 	hops := c.chain()
 	if len(hops) > MaxHops {
 		return newErrorf(ErrInvalidConfig, "too many hops: at most %d hosts (%d jump) are supported", MaxHops, MaxHops-1)
+	}
+	if err := c.validateProxy(); err != nil {
+		return err
 	}
 	for i, h := range hops {
 		if err := h.validateHost(); err != nil {

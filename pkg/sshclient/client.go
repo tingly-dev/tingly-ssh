@@ -77,6 +77,10 @@ func (c *Client) Connect(config *Config) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
+	first, err := firstHopDialer(config)
+	if err != nil {
+		return err
+	}
 
 	c.mu.Lock()
 	if c.connected {
@@ -93,7 +97,7 @@ func (c *Client) Connect(config *Config) error {
 	c.mu.Unlock()
 
 	hops := config.chain()
-	client, jumps, err := dialChain(ctx, hops, len(hops))
+	client, jumps, err := dialChain(ctx, hops, len(hops), first)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -132,12 +136,13 @@ var connectTimeout = 30 * time.Second
 // dialChain connects through hops in order, returning the last one and the
 // jump hosts it goes through. On failure nothing is left open. total is the
 // length of the whole chain, so errors name the hop even when only the jump
-// hosts are dialled (host-key inspection).
-func dialChain(ctx context.Context, hops []*Config, total int) (*ssh.Client, []*ssh.Client, error) {
+// hosts are dialled (host-key inspection). first opens the first hop's TCP
+// connection (directly or through the proxy).
+func dialChain(ctx context.Context, hops []*Config, total int, first tcpDialer) (*ssh.Client, []*ssh.Client, error) {
 	var jumps []*ssh.Client
 	var via *ssh.Client
 	for i, hop := range hops {
-		client, err := dialHop(ctx, hop, via, hopLabel(i, total))
+		client, err := dialHop(ctx, hop, via, first, hopLabel(i, total))
 		if err != nil {
 			closeClients(jumps)
 			return nil, nil, err
@@ -150,9 +155,10 @@ func dialChain(ctx context.Context, hops []*Config, total int) (*ssh.Client, []*
 	return via, jumps, nil
 }
 
-// dialHop opens one SSH connection: directly, or through via when it is set.
-// label prefixes errors so a failure names its hop. Gives up when ctx is done.
-func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string) (*ssh.Client, error) {
+// dialHop opens one SSH connection: with first (directly or through the
+// proxy), or through via when it is set. label prefixes errors so a failure
+// names its hop. Gives up when ctx is done.
+func dialHop(ctx context.Context, config *Config, via *ssh.Client, first tcpDialer, label string) (*ssh.Client, error) {
 	// Authentication: every key (the configured files, then the agent's) in
 	// one publickey method, then password. Validate requires at least one.
 	// One method matters: the Go client tries each method name once, so a
@@ -243,6 +249,8 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 	where := addr
 	if via != nil {
 		where += " via jump host"
+	} else if first.via != "" {
+		where += " via " + first.via
 	}
 	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
@@ -257,11 +265,11 @@ func dialHop(ctx context.Context, config *Config, via *ssh.Client, label string)
 		return wrapError(ErrConnectionFailed, fmt.Errorf("%sfailed to connect to %s: %w", label, where, err))
 	}
 
-	// Directly over TCP, or over a direct-tcpip channel through the jump host
+	// Over TCP (directly or through the proxy), or over a direct-tcpip
+	// channel through the jump host
 	var conn net.Conn
 	if via == nil {
-		var d net.Dialer
-		conn, err = d.DialContext(dctx, "tcp", addr)
+		conn, err = first.dial(dctx, "tcp", addr)
 	} else {
 		conn, err = via.DialContext(dctx, "tcp", addr)
 	}
@@ -897,14 +905,20 @@ func InspectHostKey(ctx context.Context, config *Config) (string, error) {
 	if config == nil || config.Host == "" || config.Port <= 0 {
 		return "", newError(ErrInvalidConfig, "host and port are required")
 	}
+	if err := config.validateProxy(); err != nil {
+		return "", err
+	}
+	first, err := firstHopDialer(config)
+	if err != nil {
+		return "", err
+	}
 	// A target behind jump hosts is only reachable through them: those hops
 	// are opened and authenticated first, then the target's key is inspected.
 	hops := config.chain()
 	var via *ssh.Client
 	if len(hops) > 1 {
 		var jumps []*ssh.Client
-		var err error
-		via, jumps, err = dialChain(ctx, hops[:len(hops)-1], len(hops))
+		via, jumps, err = dialChain(ctx, hops[:len(hops)-1], len(hops), first)
 		if err != nil {
 			return "", err
 		}
@@ -912,18 +926,20 @@ func InspectHostKey(ctx context.Context, config *Config) (string, error) {
 		defer via.Close() // dialChain returns the last jump separately
 	}
 	addr := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
-	var dialer net.Dialer
 	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	var conn net.Conn
-	var err error
 	if via == nil {
-		conn, err = dialer.DialContext(dctx, "tcp", addr)
+		conn, err = first.dial(dctx, "tcp", addr)
 	} else {
 		conn, err = via.DialContext(dctx, "tcp", addr)
 	}
 	if err != nil {
-		return "", wrapError(ErrConnectionFailed, fmt.Errorf("inspect host key: %w", err))
+		what := "inspect host key"
+		if via == nil && first.via != "" {
+			what += " via " + first.via
+		}
+		return "", wrapError(ErrConnectionFailed, fmt.Errorf("%s: %w", what, err))
 	}
 	defer conn.Close()
 
